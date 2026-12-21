@@ -1,0 +1,9 @@
+# Build artifacts — compiled binaries and scratch output (rebuildable, not committed)
+agent/chaff
+report/chaffreport
+*.o
+*.out
+*.iso
+
+# Go vendor dir, if ever generated
+vendor/
