@@ -18,65 +18,28 @@ import (
 // one install. The automated "this left the real server" tripwire is the
 // operator-planted canary set (genCanaries), matched by value in the guard.
 
-// persona is this install's fake-data generator. The default consumer-domain
-// mix makes an address read like a real person's; operators can override it
-// with policy.honey_domains (for example a domain they actually control).
+// persona is this install's fake-data generator. It draws each record's
+// nationality from a weighted set of locales (see locale.go), so the fake
+// customer base reads like a real one. Operators can pin the countries with
+// policy.honey_locales and force a mail domain with policy.honey_domains (for
+// example one they control).
 type persona struct {
 	salt    uint64
-	domains []string
+	locales []*locale
+	domains []string // operator override; nil => use each record's locale domains
 }
 
-// defaultHoneyDomains is a frequency-weighted mix of real consumer mail
-// providers, so a fake customer's address is indistinguishable from a genuine
-// one. (Real domains, invented local-parts only - never an invented company
-// domain, which could collide with a real business.)
-var defaultHoneyDomains = []string{
-	"gmail.com", "gmail.com", "gmail.com", "gmail.com",
-	"outlook.com", "outlook.com", "yahoo.com", "yahoo.com",
-	"icloud.com", "icloud.com", "hotmail.com", "live.com",
-	"aol.com", "proton.me", "comcast.net", "me.com",
-}
+var honey = newPersona(0, nil, nil)
 
-// Broad, realistically-distributed name pools (top US given/surnames), picked
-// per record from the per-install rng - not a short cycling list that reads as
-// synthetic.
-var honeyFirst = []string{
-	"James", "Mary", "Robert", "Patricia", "John", "Jennifer", "Michael", "Linda",
-	"David", "Elizabeth", "William", "Barbara", "Richard", "Susan", "Joseph", "Jessica",
-	"Thomas", "Karen", "Christopher", "Sarah", "Daniel", "Lisa", "Matthew", "Nancy",
-	"Anthony", "Betty", "Mark", "Sandra", "Donald", "Ashley", "Steven", "Emily",
-	"Andrew", "Kimberly", "Joshua", "Donna", "Kevin", "Michelle", "Brian", "Carol",
-	"Emma", "Olivia", "Noah", "Ava", "Liam", "Sophia", "Ethan", "Isabella",
-}
-var honeyLast = []string{
-	"Smith", "Johnson", "Williams", "Brown", "Jones", "Garcia", "Miller", "Davis",
-	"Rodriguez", "Martinez", "Hernandez", "Lopez", "Gonzalez", "Wilson", "Anderson", "Thomas",
-	"Taylor", "Moore", "Jackson", "Martin", "Lee", "Perez", "Thompson", "White",
-	"Harris", "Sanchez", "Clark", "Ramirez", "Lewis", "Robinson", "Walker", "Young",
-	"Allen", "King", "Wright", "Scott", "Torres", "Nguyen", "Hill", "Flores",
-	"Green", "Adams", "Nelson", "Baker", "Hall", "Rivera", "Campbell", "Mitchell",
-}
-
-// Real, in-service US area codes - never 555 (the fiction prefix).
-var honeyAreaCodes = []string{
-	"212", "213", "312", "404", "415", "512", "617", "646", "702", "718",
-	"737", "801", "857", "917", "305", "206", "503", "602", "303", "480",
-	"469", "832", "713", "210", "408", "619", "720", "929", "984", "202",
-}
-
-var honey = newPersona(0, nil)
-
-func newPersona(salt uint64, domains []string) *persona {
-	d := domains
-	if len(d) == 0 {
-		d = defaultHoneyDomains
-	}
-	return &persona{salt: salt, domains: d}
+func newPersona(salt uint64, domains, localeNames []string) *persona {
+	return &persona{salt: salt, locales: resolveLocales(localeNames), domains: domains}
 }
 
 // installHoney fixes this install's fake-data persona at serve time (mirrors
 // installSecrets). Called once before the honeypot/tarpit starts serving.
-func installHoney(salt uint64, domains []string) { honey = newPersona(salt, domains) }
+func installHoney(salt uint64, domains, localeNames []string) {
+	honey = newPersona(salt, domains, localeNames)
+}
 
 // personaRng returns the deterministic rng for one (install, id): the same
 // install and id always yield the same person, so pagination and repeat lookups
@@ -87,7 +50,7 @@ func personaRng(id int) *rand.Rand {
 }
 
 func honeyEmailLocal(r *rand.Rand, first, last string) string {
-	f, l := strings.ToLower(first), strings.ToLower(last)
+	f, l := asciiFold(first), asciiFold(last)
 	switch r.Intn(6) {
 	case 0:
 		return f + "." + l
@@ -104,29 +67,25 @@ func honeyEmailLocal(r *rand.Rand, first, last string) string {
 	}
 }
 
-func honeyPhone(r *rand.Rand) string {
-	ac := honeyAreaCodes[r.Intn(len(honeyAreaCodes))]
-	exch := fmt.Sprintf("%d%02d", 2+r.Intn(8), r.Intn(100)) // NXX, first digit 2-9
-	if exch == "555" {
-		exch = "556"
-	}
-	return fmt.Sprintf("(%s) %s-%04d", ac, exch, r.Intn(10000))
-}
-
 // fakeCustomer returns this install's synthetic person for id: a realistic,
-// salt-seeded record with no placeholder tells.
+// salt-seeded record (name, email, phone and card all in the drawn locale's
+// style) with no placeholder tells.
 func fakeCustomer(id int) map[string]any {
 	r := personaRng(id)
-	first := honeyFirst[r.Intn(len(honeyFirst))]
-	last := honeyLast[r.Intn(len(honeyLast))]
+	loc := honey.locales[r.Intn(len(honey.locales))]
+	first := loc.first[r.Intn(len(loc.first))]
+	last := loc.last[r.Intn(len(loc.last))]
 	local := honeyEmailLocal(r, first, last)
-	dom := honey.domains[r.Intn(len(honey.domains))]
+	doms := honey.domains // operator override wins; else the locale's own mix
+	if len(doms) == 0 {
+		doms = loc.domains
+	}
 	return map[string]any{
 		"id":    id,
 		"name":  first + " " + last,
-		"email": local + "@" + dom,
-		"phone": honeyPhone(r),
-		"card":  cardFromBINs(r),
+		"email": local + "@" + doms[r.Intn(len(doms))],
+		"phone": loc.phone(r),
+		"card":  honeyCard(honey.salt, r),
 	}
 }
 
@@ -251,8 +210,8 @@ func honeypotHandler(service string, prof *HoneyProfile) http.Handler {
 
 func serveHoneypot(p Policy, listen, profilePath string) {
 	setFrontend(p)
-	installSecrets(saltOf(p))               // per-install honeytokens
-	installHoney(saltOf(p), p.HoneyDomains) // per-install fake-customer persona
+	installSecrets(saltOf(p))                               // per-install honeytokens
+	installHoney(saltOf(p), p.HoneyDomains, p.HoneyLocales) // per-install fake-customer persona
 	var prof *HoneyProfile
 	if profilePath != "" {
 		var err error

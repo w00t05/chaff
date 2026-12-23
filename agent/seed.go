@@ -1,8 +1,13 @@
 package main
 
 import (
+	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"math/rand"
 	"os"
 	"strings"
@@ -95,7 +100,7 @@ func genCanaries(salt uint64) []string {
 		out = append(out, fmt.Sprintf("%s.%s%d@%s",
 			first[r.Intn(len(first))], last[r.Intn(len(last))], 1000+r.Intn(9000), dom[r.Intn(len(dom))]))
 	}
-	return append(out, cardFromBINs(r)) // a card too, so a dumped card column also trips
+	return append(out, honeyCard(salt, r)) // a card too, so a dumped card column also trips
 }
 
 // honeyBINs are realistic 16-digit issuer prefixes (Visa 4, Mastercard 51-55,
@@ -107,20 +112,97 @@ var honeyBINs = []string{
 	"6011", "6500",
 }
 
-// cardFromBINs builds a 16-digit number from a realistic issuer prefix with a
-// valid Luhn check digit, so it is indistinguishable from a real card and
-// passes the guard's Luhn test.
-func cardFromBINs(r *rand.Rand) string {
+// honeyCard builds a 16-digit number from a realistic issuer prefix that is
+// indistinguishable from a real card (realistic BIN, valid Luhn) yet carries a
+// hidden per-install signature so CHAFF can recognise its own served/planted
+// data later, with no lookup table. Layout: digits 1-10 are BIN + random body;
+// digits 11-15 are a salt-keyed MAC of digits 1-10; digit 16 is the Luhn check
+// over digits 1-15. isHoneyCard reverses it. Without the install salt the MAC
+// is unforgeable and the number looks ordinary; a random real card collides
+// with the MAC only ~1 in 100000.
+func honeyCard(salt uint64, r *rand.Rand) string {
 	d := []byte(honeyBINs[r.Intn(len(honeyBINs))])
-	for len(d) < 15 {
+	for len(d) < 10 {
 		d = append(d, byte('0'+r.Intn(10)))
 	}
+	d = append(d, []byte(cardMAC(salt, d[:10]))...) // digits 11-15
 	for c := byte('0'); c <= '9'; c++ {
 		if luhn(string(append(append([]byte{}, d...), c))) {
 			return string(append(d, c))
 		}
 	}
 	return string(append(d, '0'))
+}
+
+// cardMAC returns the 5-decimal-digit salt-keyed MAC of the first-10 digits.
+func cardMAC(salt uint64, head []byte) string {
+	var key [8]byte
+	binary.BigEndian.PutUint64(key[:], salt)
+	mac := hmac.New(sha256.New, key[:])
+	mac.Write(head)
+	sum := mac.Sum(nil)
+	return fmt.Sprintf("%05d", binary.BigEndian.Uint32(sum[:4])%100000)
+}
+
+// isHoneyCard reports whether s is one of this install's honeytoken cards:
+// a 16-digit, Luhn-valid number whose embedded MAC verifies under salt. Tolerant
+// of spaces/dashes an attacker's dump may add.
+func isHoneyCard(salt uint64, s string) bool {
+	var d []byte
+	for i := 0; i < len(s); i++ {
+		if s[i] >= '0' && s[i] <= '9' {
+			d = append(d, s[i])
+		} else if s[i] != ' ' && s[i] != '-' {
+			return false // a non-separator, non-digit rune: not a bare card
+		}
+	}
+	if len(d) != 16 || !luhn(string(d)) {
+		return false
+	}
+	return cardMAC(salt, d[:10]) == string(d[10:15])
+}
+
+// verifyDump scans a breach dump or paste (FILE, or stdin when path is "") for
+// this install's honeytokens: served/planted cards recognised by their
+// salt-keyed MAC, plus the planted canaries. A hit is proof the data came from
+// this deployment. Read-only; the data never leaves the box.
+func verifyDump(p Policy, path string) {
+	var (
+		data []byte
+		err  error
+	)
+	if path == "" {
+		data, err = io.ReadAll(os.Stdin)
+	} else {
+		data, err = os.ReadFile(path)
+	}
+	if err != nil {
+		fatal(err)
+	}
+	salt := saltOf(p)
+	hits, seen := 0, map[string]bool{}
+	for _, c := range cardRE.FindAll(data, -1) {
+		s := string(c)
+		if !seen[s] && isHoneyCard(salt, s) {
+			seen[s], hits = true, hits+1
+			fmt.Printf("honeytoken card: %s\n", s)
+		}
+	}
+	low := bytes.ToLower(data)
+	for _, c := range append(genCanaries(salt), p.Data.Canaries...) {
+		if c == "" || seen[c] {
+			continue
+		}
+		if bytes.Contains(low, bytes.ToLower([]byte(c))) {
+			seen[c], hits = true, hits+1
+			fmt.Printf("canary: %s\n", c)
+		}
+	}
+	if hits == 0 {
+		fmt.Println("no CHAFF honeytokens from this install found in input")
+	} else {
+		fmt.Printf("%d CHAFF honeytoken(s) from this install present - proof the data originated here\n", hits)
+	}
 }
 
 // baseVocab seeds the maze. Kept generic; a real site's own path words are

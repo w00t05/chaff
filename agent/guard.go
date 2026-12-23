@@ -292,6 +292,17 @@ func (g *Guard) inspect(who string, parts ...[]byte) (kind, detail string, recor
 			pii[v] = true
 		}
 	}
+	// A honeypot-served fake card carries this install's salt-keyed signature.
+	// Its appearance in a REAL response means an attacker fed scraped honeypot
+	// data back to the live app - a definitive leak signal, like a canary.
+	for v := range pii {
+		if isHoneyCard(g.salt, v) {
+			g.mu.Lock()
+			g.scheduleLockdown()
+			g.mu.Unlock()
+			return "honeytoken_leak", "a honeypot-served fake card reappeared in a real response", 0
+		}
+	}
 	// Secret material trips at its own low bar (default 0 => the first one).
 	// Values under the bar still count toward the per-client scraping limit.
 	if d.MaxSecretsPerResponse >= 0 {

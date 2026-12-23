@@ -18,6 +18,22 @@ func newGuard(inc *[]Incident) *Guard {
 		clients: map[string]*client{}, now: time.Now, report: func(i Incident) { *inc = append(*inc, i) }}
 }
 
+func TestHoneytokenCardLeakDetected(t *testing.T) {
+	var salt uint64 = 0xC0FFEE
+	var inc []Incident
+	g := newGuard(&inc)
+	g.salt = salt
+	// A honeypot-served card for this install, fed back into the real app.
+	card := honeyCard(salt, rngOf(42))
+	if k, _ := g.check("x", []byte(`{"id":5,"card":"`+card+`"}`)); k != "honeytoken_leak" {
+		t.Fatalf("served honeytoken card should flag honeytoken_leak, got %q", k)
+	}
+	// An ordinary Luhn-valid card must not trip it.
+	if k, _ := g.check("y", []byte(`{"card":"4111111111111111"}`)); k == "honeytoken_leak" {
+		t.Fatal("ordinary card falsely flagged as honeytoken")
+	}
+}
+
 func TestGuard(t *testing.T) {
 	var inc []Incident
 	g := newGuard(&inc)

@@ -9,31 +9,68 @@ import (
 )
 
 func TestFakeCustomerDeterministicAndFake(t *testing.T) {
-	installHoney(0xA11CE, nil)
+	installHoney(0xA11CE, nil, nil)
+	defer installHoney(0, nil, nil) // restore the default persona for other tests
 	a := fakeCustomer(250)
 	b := fakeCustomer(250)
 	if a["email"] != b["email"] || a["card"] != b["card"] || a["phone"] != b["phone"] {
 		t.Fatal("not deterministic for a fixed install")
 	}
 	email := strings.ToLower(a["email"].(string))
-	phone := a["phone"].(string)
-	// Realistic now, not a placeholder: no .test/example domain, no 555 prefix.
 	if strings.Contains(email, ".test") || strings.Contains(email, "example") {
 		t.Fatalf("placeholder domain in email: %v", a["email"])
-	}
-	if strings.Contains(phone, "555") {
-		t.Fatalf("fiction 555 prefix in phone: %v", phone)
 	}
 	if !strings.Contains(email, "@") || !luhn(a["card"].(string)) {
 		t.Fatalf("record not well-formed: %v", a)
 	}
-	// Salt-seeded: a different install must produce a different person for the
-	// same id, so no two deployments share fake data.
-	installHoney(0xB0B, nil)
+	// Self-verifying: CHAFF recognises its own served card under this salt...
+	if !isHoneyCard(0xA11CE, a["card"].(string)) {
+		t.Fatalf("served card not recognised as a honeytoken: %v", a["card"])
+	}
+	// ...and not under a different install's salt (the MAC is keyed).
+	if isHoneyCard(0xBEEF, a["card"].(string)) {
+		t.Fatal("card verified under the wrong salt")
+	}
+	// Salt-seeded: a different install produces a different person for the same
+	// id, so no two deployments share fake data.
+	installHoney(0xB0B, nil, nil)
 	if c := fakeCustomer(250); c["email"] == a["email"] && c["card"] == a["card"] {
 		t.Fatal("fake data is not per-install unique")
 	}
-	installHoney(0, nil) // restore the default persona for the other tests
+}
+
+func TestLocalesPhonesAndFold(t *testing.T) {
+	// asciiFold keeps accented names email-safe.
+	for name, want := range map[string]string{"Müller": "muller", "José": "jose", "Chloé": "chloe", "Jiménez": "jimenez"} {
+		if got := asciiFold(name); got != want {
+			t.Errorf("asciiFold(%q) = %q, want %q", name, got, want)
+		}
+	}
+	// The US exchange is never the 555 fiction prefix.
+	r := rngOf(7)
+	for i := 0; i < 3000; i++ {
+		ph := phoneUS(r)
+		j := strings.Index(ph, ") ")
+		if j < 0 || ph[j+2:j+5] == "555" {
+			t.Fatalf("US phone has a 555 exchange or bad format: %q", ph)
+		}
+	}
+	// honey_locales pins the country: phone country code and ASCII-only email.
+	for _, tc := range []struct{ loc, cc string }{{"de", "+49"}, {"fr", "+33"}, {"es", "+34"}, {"au", "+61"}, {"gb", "+44"}} {
+		installHoney(99, nil, []string{tc.loc})
+		for id := 0; id < 50; id++ {
+			rec := fakeCustomer(id)
+			if !strings.HasPrefix(rec["phone"].(string), tc.cc) {
+				t.Fatalf("%s locale phone = %q, want prefix %s", tc.loc, rec["phone"], tc.cc)
+			}
+			for _, b := range []byte(rec["email"].(string)) {
+				if b > 127 {
+					t.Fatalf("%s locale email not ASCII: %q", tc.loc, rec["email"])
+				}
+			}
+		}
+	}
+	installHoney(0, nil, nil)
 }
 
 func TestFakeQuoteNeverExecutes(t *testing.T) {

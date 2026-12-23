@@ -30,7 +30,8 @@ type Policy struct {
 	AllowConnect []string         `yaml:"allow_connect"`
 	Decoys       []string         `yaml:"decoys"`
 	HidePaths    []string         `yaml:"hide_paths"`    // made unreadable to the service
-	HoneyDomains []string         `yaml:"honey_domains"` // email domains for fake customers (empty = built-in real-consumer mix)
+	HoneyDomains []string         `yaml:"honey_domains"` // force fake-customer email domains (empty = each record's locale mix)
+	HoneyLocales []string         `yaml:"honey_locales"` // country mix for fake customers, weighted by repetition (empty = default intl mix)
 	Data         DataPolicy       `yaml:"data"`
 	Tarpit       *TarpitConfig    `yaml:"tarpit"`
 	Defender     *DefenderConfig  `yaml:"defender"`
@@ -462,6 +463,12 @@ func main() {
 		for _, c := range genCanaries(saltOf(p)) {
 			fmt.Println(c)
 		}
+	case verb == "verify": // scan a dump/paste for this install's honeytokens (FILE or stdin)
+		path := ""
+		if len(os.Args) > 3 {
+			path = os.Args[3]
+		}
+		verifyDump(p, path)
 	case verb == "footprint": // print this install's resolved footprint, for the installer to source
 		fp := footprintOf(p)
 		fmt.Printf("CHAFF_POLICY_NAME=%s\nCHAFF_BINARY_NAME=%s\nCHAFF_INSTALL_DIR=%s\nCHAFF_LOG_DIR=%s\nCHAFF_GUARD_PORT=%d\nCHAFF_DIVERT_PORT=%d\nCHAFF_HONEYPOT_PORT=%d\n",
