@@ -49,8 +49,11 @@ func TestBuildPageMazeAndSize(t *testing.T) {
 		t.Fatal("same URL should yield same page")
 	}
 	ctj, bj := tp.buildPage("/account", "id=5")
-	if !strings.HasPrefix(ctj, "application/json") || !strings.Contains(string(bj), honeyDomain) || !strings.Contains(string(bj), "_related") {
+	if !strings.HasPrefix(ctj, "application/json") || !strings.Contains(string(bj), "@") || !strings.Contains(string(bj), "_related") {
 		t.Fatal("known endpoint should be believable json wrapped with maze")
+	}
+	if strings.Contains(string(bj), ".test") || strings.Contains(string(bj), "example-corp") {
+		t.Fatalf("tarpit json still carries a placeholder tell: %s", bj)
 	}
 	if len(bj) < tp.cfg.MinBytes {
 		t.Fatalf("json page not padded: %d", len(bj))

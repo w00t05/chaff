@@ -29,7 +29,8 @@ type Policy struct {
 	AllowWrite   []string         `yaml:"allow_write"`
 	AllowConnect []string         `yaml:"allow_connect"`
 	Decoys       []string         `yaml:"decoys"`
-	HidePaths    []string         `yaml:"hide_paths"` // made unreadable to the service
+	HidePaths    []string         `yaml:"hide_paths"`    // made unreadable to the service
+	HoneyDomains []string         `yaml:"honey_domains"` // email domains for fake customers (empty = built-in real-consumer mix)
 	Data         DataPolicy       `yaml:"data"`
 	Tarpit       *TarpitConfig    `yaml:"tarpit"`
 	Defender     *DefenderConfig  `yaml:"defender"`

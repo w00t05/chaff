@@ -95,14 +95,24 @@ func genCanaries(salt uint64) []string {
 		out = append(out, fmt.Sprintf("%s.%s%d@%s",
 			first[r.Intn(len(first))], last[r.Intn(len(last))], 1000+r.Intn(9000), dom[r.Intn(len(dom))]))
 	}
-	return append(out, luhnCard(r)) // a card too, so a dumped card column also trips
+	return append(out, cardFromBINs(r)) // a card too, so a dumped card column also trips
 }
 
-// luhnCard builds a 16-digit Visa-shaped number with a valid check digit, so it
-// is indistinguishable from a real card and passes the guard's Luhn test.
-func luhnCard(r *rand.Rand) string {
-	d := []byte{'4'}
-	for i := 0; i < 14; i++ {
+// honeyBINs are realistic 16-digit issuer prefixes (Visa 4, Mastercard 51-55,
+// Discover 6011/65), so a fake card reads like a real one instead of an obvious
+// sequential test number.
+var honeyBINs = []string{
+	"4147", "4532", "4916", "4485", "4024", "4556",
+	"5425", "5500", "5100", "5200", "5300", "5412",
+	"6011", "6500",
+}
+
+// cardFromBINs builds a 16-digit number from a realistic issuer prefix with a
+// valid Luhn check digit, so it is indistinguishable from a real card and
+// passes the guard's Luhn test.
+func cardFromBINs(r *rand.Rand) string {
+	d := []byte(honeyBINs[r.Intn(len(honeyBINs))])
+	for len(d) < 15 {
 		d = append(d, byte('0'+r.Intn(10)))
 	}
 	for c := byte('0'); c <= '9'; c++ {

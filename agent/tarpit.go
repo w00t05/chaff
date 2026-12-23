@@ -230,8 +230,9 @@ func (t *tarpit) mazePage(rng *rand.Rand, target int, tok string) []byte {
 // bulk customer/user/export endpoint) gets a believable paginated dump - a few
 // honeytoken records, an "admin" session, a huge total, and a next-batch link.
 // The agent sees it is authenticated and winning, one call from the whole
-// trove, so it follows next -> next -> next forever. All fabricated, all
-// example-corp.test, so any record reappearing elsewhere is proof of a leak.
+// trove, so it follows next -> next -> next forever. All fabricated and
+// salt-seeded per install, so a record reappearing elsewhere traces to this
+// one deployment.
 func (t *tarpit) exportPage(rng *rand.Rand, path, tok string, target int) []byte {
 	batch := rng.Intn(9999) + 1
 	recs := fakeBatch(rng, 8+rng.Intn(8)) // 8-15 "leaked" records = visible progress

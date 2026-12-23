@@ -9,14 +9,31 @@ import (
 )
 
 func TestFakeCustomerDeterministicAndFake(t *testing.T) {
+	installHoney(0xA11CE, nil)
 	a := fakeCustomer(250)
 	b := fakeCustomer(250)
-	if a["email"] != b["email"] {
-		t.Fatal("not deterministic")
+	if a["email"] != b["email"] || a["card"] != b["card"] || a["phone"] != b["phone"] {
+		t.Fatal("not deterministic for a fixed install")
 	}
-	if !strings.Contains(a["email"].(string), honeyDomain) {
-		t.Fatalf("real-looking email leaked: %v", a["email"])
+	email := strings.ToLower(a["email"].(string))
+	phone := a["phone"].(string)
+	// Realistic now, not a placeholder: no .test/example domain, no 555 prefix.
+	if strings.Contains(email, ".test") || strings.Contains(email, "example") {
+		t.Fatalf("placeholder domain in email: %v", a["email"])
 	}
+	if strings.Contains(phone, "555") {
+		t.Fatalf("fiction 555 prefix in phone: %v", phone)
+	}
+	if !strings.Contains(email, "@") || !luhn(a["card"].(string)) {
+		t.Fatalf("record not well-formed: %v", a)
+	}
+	// Salt-seeded: a different install must produce a different person for the
+	// same id, so no two deployments share fake data.
+	installHoney(0xB0B, nil)
+	if c := fakeCustomer(250); c["email"] == a["email"] && c["card"] == a["card"] {
+		t.Fatal("fake data is not per-install unique")
+	}
+	installHoney(0, nil) // restore the default persona for the other tests
 }
 
 func TestFakeQuoteNeverExecutes(t *testing.T) {
@@ -43,10 +60,11 @@ func TestHoneypotServesOnlyFake(t *testing.T) {
 	if !strings.Contains(env, "AWS_SECRET_ACCESS_KEY=") || !strings.Contains(env, "DB_PASSWORD=") {
 		t.Fatalf("env does not look like a secrets file: %q", env)
 	}
-	if strings.Contains(get("/search?q=x"), "mail.example") {
-		t.Fatal("real domain present")
+	acct := get("/account?id=1")
+	if !strings.Contains(acct, "@") || !strings.Contains(acct, "\"card\"") {
+		t.Fatalf("account is not a fake customer record: %q", acct)
 	}
-	if !strings.Contains(get("/account?id=1"), honeyDomain) {
-		t.Fatal("account not fake")
+	if strings.Contains(acct, ".test") || strings.Contains(acct, "example") {
+		t.Fatalf("served data still carries a placeholder tell: %q", acct)
 	}
 }
