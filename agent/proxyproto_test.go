@@ -110,7 +110,8 @@ func TestServeFrontProxyProtocolRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	go srv.Serve(proxyListener{ln})
+	serveDone := make(chan struct{})
+	go func() { srv.Serve(proxyListener{ln}); close(serveDone) }()
 
 	c, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
@@ -128,4 +129,10 @@ func TestServeFrontProxyProtocolRoundTrip(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("handler never ran")
 	}
+
+	// Stop the server and join its goroutine BEFORE the deferred setFrontend
+	// reset runs, so that global write can't race the handler's clientIP read
+	// (the data race the -race detector flags intermittently under load).
+	srv.Close()
+	<-serveDone
 }
