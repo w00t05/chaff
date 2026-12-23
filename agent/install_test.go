@@ -118,8 +118,9 @@ func TestInstallWindowsCrossGen(t *testing.T) {
 	os.WriteFile(filepath.Join(webroot, "index.php"), []byte("<?php echo 1;"), 0644)
 	os.WriteFile(filepath.Join(webroot, ".env"), []byte("SECRET=x\n"), 0644)
 	dir := filepath.Join(t.TempDir(), "inst")
+	logDir := filepath.Join(t.TempDir(), "log")
 
-	if err := install([]string{webroot, "--dir", dir, "--os", "windows", "--front", "lb", "--mode", "enforce"}); err != nil {
+	if err := install([]string{webroot, "--dir", dir, "--log-dir", logDir, "--os", "windows", "--front", "lb", "--mode", "enforce"}); err != nil {
 		t.Fatalf("install: %v", err)
 	}
 	b, err := os.ReadFile(filepath.Join(dir, "policy.yaml"))
@@ -264,9 +265,10 @@ func TestInstallEndToEnd(t *testing.T) {
 	os.WriteFile(filepath.Join(webroot, "index.php"), []byte("<?php echo 1;"), 0644)
 	os.WriteFile(filepath.Join(webroot, ".env"), []byte("SECRET=x\n"), 0644)
 	dir := filepath.Join(t.TempDir(), "inst")
+	logDir := filepath.Join(t.TempDir(), "log")
 
 	// Silence the learner's stderr chatter during the test.
-	if err := install([]string{webroot, "--dir", dir, "--front", "edge", "--mode", "enforce"}); err != nil {
+	if err := install([]string{webroot, "--dir", dir, "--log-dir", logDir, "--front", "edge", "--mode", "enforce"}); err != nil {
 		t.Fatalf("install: %v", err)
 	}
 

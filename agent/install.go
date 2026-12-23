@@ -26,6 +26,7 @@ import (
 // from the footprint, so two installs never share a signature.
 type installOpts struct {
 	webroot, target, front, mode, appService, dir, listen, accessLog, binary string
+	logDir                                                                   string // override the component log dir (default: salt-derived under /var/log)
 	trustedProxies                                                           string // comma-separated CIDRs for lb mode
 	osOverride                                                               string // cross-generate for another OS (default: this host)
 	frontName                                                                string // resolved front for the printed snippet
@@ -251,6 +252,9 @@ func buildInstallPlan(p Policy, o installOpts) installPlan {
 		pl.installDir = o.dir
 	}
 	pl.logDir = fp.LogDir
+	if o.logDir != "" {
+		pl.logDir = o.logDir
+	}
 	pl.binName = fp.BinaryName // bare: used for service/unit names
 	binFile := fp.BinaryName
 	if targetOS == "windows" {
@@ -509,6 +513,7 @@ func install(args []string) error {
 	fs.StringVar(&o.mode, "mode", "", "override policy mode: monitor | enforce (default: keep learned monitor)")
 	fs.StringVar(&o.appService, "app-service", "", "systemd unit of the protected app, to attach the sandbox drop-in")
 	fs.StringVar(&o.dir, "dir", "", "override install dir (default: salt-derived footprint dir)")
+	fs.StringVar(&o.logDir, "log-dir", "", "override the component log dir (default: salt-derived under /var/log)")
 	fs.StringVar(&o.listen, "listen", "", "public bind for edge mode (default 0.0.0.0:80)")
 	fs.StringVar(&o.accessLog, "access-log", "", "front access log for the reflex watcher (optional; IIS W3C log on Windows)")
 	fs.StringVar(&o.osOverride, "os", "", "cross-generate artifacts for another OS: linux | windows (default: this host)")
@@ -518,7 +523,7 @@ func install(args []string) error {
 	// WEBROOT is the first argument; flags follow it (Go's flag package stops at
 	// the first positional, so the webroot cannot sit after the flags).
 	if len(args) < 1 || strings.HasPrefix(args[0], "-") {
-		return fmt.Errorf("usage: chaff install WEBROOT [--target URL] [--front sidecar|lb|edge|nlb] [--trusted-proxies CIDR,...] [--os linux|windows] [--mode monitor|enforce] [--app-service NAME] [--minimal] [--activate] [--dry-run]")
+		return fmt.Errorf("usage: chaff install WEBROOT [--target URL] [--front sidecar|lb|edge|nlb] [--trusted-proxies CIDR,...] [--os linux|windows] [--mode monitor|enforce] [--app-service NAME] [--dir DIR] [--log-dir DIR] [--minimal] [--activate] [--dry-run]")
 	}
 	o.webroot = args[0]
 	if err := fs.Parse(args[1:]); err != nil {
