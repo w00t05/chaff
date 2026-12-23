@@ -100,7 +100,7 @@ var secretPats = []secretPat{
 // findSecrets returns the distinct secret/credential values in a body and the
 // sorted kinds that matched. Values stay in memory only: incidents report the
 // kinds and a count, never the secret itself.
-func findSecrets(b []byte) (map[string]bool, string) {
+func findSecrets(b []byte) (map[string]bool, []string) {
 	out := map[string]bool{}
 	kinds := map[string]bool{}
 	for _, p := range secretPats {
@@ -109,15 +109,49 @@ func findSecrets(b []byte) (map[string]bool, string) {
 			kinds[p.kind] = true
 		}
 	}
-	if len(kinds) == 0 {
-		return out, ""
-	}
 	ks := make([]string, 0, len(kinds))
 	for k := range kinds {
 		ks = append(ks, k)
 	}
 	sort.Strings(ks)
-	return out, strings.Join(ks, ", ")
+	return out, ks
+}
+
+func joinKinds(set map[string]bool) string {
+	ks := make([]string, 0, len(set))
+	for k := range set {
+		ks = append(ks, k)
+	}
+	sort.Strings(ks)
+	return strings.Join(ks, ", ")
+}
+
+// inspectable reports whether a response body of this content type is worth
+// scanning for data. Binary payloads (images, video, fonts, archives, opaque
+// octet-streams) never carry the identifiers/secrets the guard looks for, so
+// scanning them is wasted CPU and a false-positive source; text/JSON/XML/CSV/
+// HTML/form bodies are scanned. An empty/unknown type is scanned, to stay safe.
+func inspectable(ct string) bool {
+	ct = strings.ToLower(strings.TrimSpace(ct))
+	if i := strings.IndexByte(ct, ';'); i >= 0 {
+		ct = strings.TrimSpace(ct[:i])
+	}
+	switch {
+	case ct == "":
+		return true
+	case strings.HasPrefix(ct, "text/"):
+		return true
+	case strings.HasPrefix(ct, "image/"), strings.HasPrefix(ct, "video/"),
+		strings.HasPrefix(ct, "audio/"), strings.HasPrefix(ct, "font/"):
+		return false
+	case strings.Contains(ct, "json"), strings.Contains(ct, "xml"),
+		strings.Contains(ct, "javascript"), strings.Contains(ct, "csv"),
+		strings.Contains(ct, "html"), strings.Contains(ct, "yaml"),
+		strings.Contains(ct, "x-www-form-urlencoded"):
+		return true
+	}
+	// Any other application/* (octet-stream, pdf, zip, protobuf, wasm, ...): skip.
+	return false
 }
 
 type client struct {
@@ -126,16 +160,43 @@ type client struct {
 }
 
 type Guard struct {
-	p        Policy
-	fp       Footprint
-	b        *Budget // adaptive segmented exfil budget; nil when disabled
-	salt     uint64
-	mu       sync.Mutex
-	clients  map[string]*client
-	lockFrom time.Time // lockdown becomes active at (scheduled, jittered)
-	lockTo   time.Time // ...and ends at
-	now      func() time.Time
-	report   func(Incident)
+	p          Policy
+	fp         Footprint
+	b          *Budget  // adaptive segmented exfil budget; nil when disabled
+	salt       uint64
+	lcCanaries [][]byte // policy canaries lowercased once (set at startup)
+	mu         sync.Mutex
+	clients    map[string]*client
+	lastPrune  time.Time // clients map pruned at most once per window-quarter
+	lockFrom   time.Time // lockdown becomes active at (scheduled, jittered)
+	lockTo     time.Time // ...and ends at
+	now        func() time.Time
+	report     func(Incident)
+}
+
+// canaryHit reports whether any configured canary appears in any of the parts,
+// case-insensitively. It does nothing (and allocates nothing) when no canary is
+// configured, and reuses the lowercased canary list computed once at startup.
+func (g *Guard) canaryHit(parts ...[]byte) bool {
+	if len(g.p.Data.Canaries) == 0 {
+		return false
+	}
+	lc := g.lcCanaries
+	if lc == nil { // fallback for a Guard built without serveGuard (tests)
+		lc = make([][]byte, len(g.p.Data.Canaries))
+		for i, c := range g.p.Data.Canaries {
+			lc[i] = bytes.ToLower([]byte(c))
+		}
+	}
+	for _, part := range parts {
+		low := bytes.ToLower(part)
+		for _, c := range lc {
+			if bytes.Contains(low, c) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // scheduleLockdown arms a tightened per-client limit, but NOT on the request
@@ -163,27 +224,39 @@ func (g *Guard) check(who string, body []byte) (kind, detail string) {
 // inspect is check plus the count of distinct identifiers found. records>0 with
 // an empty kind means the response carried sensitive data and was allowed: the
 // signal the exfil budget meters. A blocked response returns records 0.
-func (g *Guard) inspect(who string, body []byte) (kind, detail string, records int) {
+func (g *Guard) inspect(who string, parts ...[]byte) (kind, detail string, records int) {
 	d := g.p.Data
-	low := bytes.ToLower(body)
-	for _, c := range d.Canaries {
-		if bytes.Contains(low, bytes.ToLower([]byte(c))) {
-			g.mu.Lock()
-			g.scheduleLockdown()
-			g.mu.Unlock()
-			return "canary_record_leak", "a planted fake customer appeared in a response", 0
+	if g.canaryHit(parts...) {
+		g.mu.Lock()
+		g.scheduleLockdown()
+		g.mu.Unlock()
+		return "canary_record_leak", "a planted fake customer appeared in a response", 0
+	}
+	pii := map[string]bool{}
+	for _, part := range parts {
+		for v := range findPII(part) {
+			pii[v] = true
 		}
 	}
-	pii := findPII(body)
 	// Secret material trips at its own low bar (default 0 => the first one).
 	// Values under the bar still count toward the per-client scraping limit.
 	if d.MaxSecretsPerResponse >= 0 {
-		if sset, kinds := findSecrets(body); len(sset) > d.MaxSecretsPerResponse {
-			return "secret_material_leak", fmt.Sprintf("%d credential/secret value(s) in one response (limit %d; %s)", len(sset), d.MaxSecretsPerResponse, kinds), 0
-		} else {
-			for v := range sset {
-				pii[v] = true
+		sset := map[string]bool{}
+		kinds := map[string]bool{}
+		for _, part := range parts {
+			s, ks := findSecrets(part)
+			for v := range s {
+				sset[v] = true
 			}
+			for _, k := range ks {
+				kinds[k] = true
+			}
+		}
+		if len(sset) > d.MaxSecretsPerResponse {
+			return "secret_material_leak", fmt.Sprintf("%d credential/secret value(s) in one response (limit %d; %s)", len(sset), d.MaxSecretsPerResponse, joinKinds(kinds)), 0
+		}
+		for v := range sset {
+			pii[v] = true
 		}
 	}
 	if d.MaxPerResponse > 0 && len(pii) > d.MaxPerResponse {
@@ -199,13 +272,19 @@ func (g *Guard) inspect(who string, body []byte) (kind, detail string, records i
 	if d.LockdownPerClient > 0 && !now.Before(g.lockFrom) && now.Before(g.lockTo) {
 		limit = d.LockdownPerClient
 	}
-	for k, c := range g.clients {
-		if now.Sub(c.start) > win {
-			delete(g.clients, k)
+	// Prune expired clients at most once per window-quarter. This scan is
+	// O(clients) and used to run under this lock on every record-bearing
+	// response; a stale individual entry is handled below regardless.
+	if now.Sub(g.lastPrune) > win/4 {
+		for k, c := range g.clients {
+			if now.Sub(c.start) > win {
+				delete(g.clients, k)
+			}
 		}
+		g.lastPrune = now
 	}
 	c := g.clients[who]
-	if c == nil {
+	if c == nil || now.Sub(c.start) > win { // absent, or stale (lazy prune may not have run)
 		c = &client{now, map[string]bool{}}
 		g.clients[who] = c
 	}
@@ -218,8 +297,13 @@ func (g *Guard) inspect(who string, body []byte) (kind, detail string, records i
 	if fresh > 0 && len(c.seen)+fresh > limit {
 		return "data_scraping", fmt.Sprintf("one client reached %d different identifiers (limit %d in %d min)", len(c.seen)+fresh, limit, d.WindowMinutes), 0
 	}
-	for v := range pii {
-		c.seen[v] = true
+	// Bound memory: stop growing a client's set well past its limit. In monitor
+	// mode nothing blocks, so an unbounded scraper would otherwise grow this set
+	// for the whole window.
+	if limit <= 0 || len(c.seen) < limit*4 {
+		for v := range pii {
+			c.seen[v] = true
+		}
 	}
 	return "", "", len(pii)
 }
@@ -256,12 +340,29 @@ func (g *Guard) handler(target *url.URL) http.Handler {
 	}
 	rp.Transport = &http.Transport{DisableCompression: true, MaxIdleConnsPerHost: 64}
 	rp.ModifyResponse = func(res *http.Response) error {
+		r := res.Request
+		// Read a bounded prefix; the rest of res.Body stays unread so an oversized
+		// response can be streamed through intact below instead of truncated.
 		body, err := io.ReadAll(io.LimitReader(res.Body, maxInspect+1))
-		res.Body.Close()
 		if err != nil {
+			res.Body.Close()
 			return err
 		}
-		r := res.Request
+		// Too large to inspect. In monitor mode CHAFF must not alter the response,
+		// so splice the prefix back in front of the unread remainder and pass it
+		// through whole (buffering-and-truncating would corrupt the body). Only
+		// enforce mode blocks an uninspectable response.
+		if len(body) > maxInspect && g.p.Mode != "enforce" {
+			g.report(Incident{Time: g.now(), Service: g.p.Service, Kind: "uninspectable_response", Blocked: false,
+				Detail:   "response too large to inspect (passed through unmodified: monitor mode)",
+				Requests: []Request{{ID: r.Header.Get("X-Request-Id"), IP: clientIP(r), Method: r.Method, URI: r.URL.RequestURI(), Status: res.StatusCode}}})
+			res.Body = struct {
+				io.Reader
+				io.Closer
+			}{io.MultiReader(bytes.NewReader(body), res.Body), res.Body}
+			return nil
+		}
+		res.Body.Close()
 		kind, detail, records := "", "", 0
 		if enc := res.Header.Get("Content-Encoding"); enc != "" && enc != "identity" {
 			kind, detail = "uninspectable_response", "encoded response: "+enc
@@ -269,9 +370,14 @@ func (g *Guard) handler(target *url.URL) http.Handler {
 			kind, detail = "uninspectable_response", "response too large to inspect"
 		} else if max := g.p.Data.RouteBytes[r.URL.Path]; max > 0 && len(body) > max {
 			kind, detail = "oversized_response", fmt.Sprintf("%d bytes from a page limited to %d", len(body), max)
-		} else {
+		} else if inspectable(res.Header.Get("Content-Type")) {
 			hdr, _ := json.Marshal(res.Header) // headers can carry data out too
-			kind, detail, records = g.inspect(clientIP(r), append(append([]byte{}, body...), hdr...))
+			kind, detail, records = g.inspect(clientIP(r), body, hdr)
+		} else {
+			// Non-text body (image/video/binary): skip the body scan, but still
+			// check the (small) headers, which can carry data out too.
+			hdr, _ := json.Marshal(res.Header)
+			kind, detail, records = g.inspect(clientIP(r), hdr)
 		}
 		// A record-bearing response that passed the fixed limits is metered
 		// against the adaptive segmented budget: the only thing that catches a
@@ -312,8 +418,6 @@ func (g *Guard) handler(target *url.URL) http.Handler {
 				if srv != "" {
 					res.Header.Set("Server", srv)
 				}
-			} else if len(body) > maxInspect {
-				return fmt.Errorf("response exceeds inspection limit")
 			}
 		}
 		res.Body = io.NopCloser(bytes.NewReader(body))
@@ -349,9 +453,18 @@ func serveGuard(p Policy, listen, target string) {
 	// policy lists. They are unique per deployment, so a canary learned from
 	// one CHAFF install reveals nothing about the next.
 	p.Data.Canaries = append(append([]string{}, p.Data.Canaries...), genCanaries(salt)...)
+	lc := make([][]byte, len(p.Data.Canaries))
+	for i, c := range p.Data.Canaries {
+		lc[i] = bytes.ToLower([]byte(c))
+	}
 	var mu sync.Mutex
 	enc := json.NewEncoder(os.Stdout)
-	g := &Guard{p: p, fp: footprintOf(p), b: newBudget(p, time.Now), salt: salt, clients: map[string]*client{}, now: time.Now, report: func(i Incident) { mu.Lock(); enc.Encode(i); mu.Unlock() }}
-	srv := &http.Server{Addr: listen, Handler: g.handler(u), ReadHeaderTimeout: 10 * time.Second}
+	g := &Guard{p: p, fp: footprintOf(p), b: newBudget(p, time.Now), salt: salt, lcCanaries: lc, clients: map[string]*client{}, now: time.Now, report: func(i Incident) { mu.Lock(); enc.Encode(i); mu.Unlock() }}
+	// ReadHeaderTimeout caps header slowloris; IdleTimeout reaps idle keep-alives.
+	// ReadTimeout/WriteTimeout are deliberately left unset: as an inline proxy the
+	// guard must carry slow or large uploads and downloads (e.g. file transfers)
+	// that a fixed whole-request/response deadline would sever.
+	srv := &http.Server{Addr: listen, Handler: g.handler(u),
+		ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, MaxHeaderBytes: 1 << 20}
 	log.Fatal(serveFront(srv))
 }

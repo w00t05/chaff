@@ -86,9 +86,10 @@ func (s stubDecider) Decide(in DefenderInput) []Action {
 }
 
 type caseState struct {
-	counts map[string]int
-	score  int
-	last   []string
+	counts   map[string]int
+	score    int
+	last     []string
+	lastSeen time.Time
 }
 
 type defender struct {
@@ -130,12 +131,21 @@ func (d *defender) ingest(i Incident) {
 	if client == "" {
 		return
 	}
+	now := d.now()
+	idle := time.Duration(d.cfg.TTLMinutes) * time.Minute
 	d.mu.Lock()
 	c := d.cases[client]
 	if c == nil {
-		c = &caseState{counts: map[string]int{}}
+		c = &caseState{counts: map[string]int{}, lastSeen: now}
 		d.cases[client] = c
+	} else if !c.lastSeen.IsZero() && now.Sub(c.lastSeen) > idle {
+		// Stale case: the client went quiet for a full TTL, so its score decays to
+		// zero before this new activity folds in. This bounds slow false positives
+		// (a benign client no longer accretes a monotonic score for the life of the
+		// process) and lets prune reclaim its memory.
+		c.counts, c.score, c.last = map[string]int{}, 0, nil
 	}
+	c.lastSeen = now
 	c.counts[i.Kind]++
 	c.score += w
 	if c.last = append(c.last, i.Kind); len(c.last) > 8 {
@@ -153,6 +163,13 @@ func (d *defender) ingest(i Incident) {
 	}
 }
 
+func (d *defender) scoreLocked(client string) int {
+	if cs := d.cases[client]; cs != nil {
+		return cs.score
+	}
+	return 0
+}
+
 func (d *defender) apply(a Action) {
 	if a.Type != "quarantine" { // engine refuses anything but the known tightening action
 		d.emit(dec(d, "defender_refused_action", a.Client, "unknown action type: "+a.Type))
@@ -163,14 +180,42 @@ func (d *defender) apply(a Action) {
 		return
 	}
 	d.mu.Lock()
-	if _, ok := d.quarantined[a.Client]; !ok && len(d.quarantined) >= d.cfg.MaxQuarantined {
-		d.mu.Unlock()
-		d.emit(dec(d, "defender_cap_reached", a.Client, fmt.Sprintf("at max_quarantined=%d; NOT quarantining (availability floor)", d.cfg.MaxQuarantined)))
+	_, already := d.quarantined[a.Client]
+	capped, evicted := false, ""
+	if !already && len(d.quarantined) >= d.cfg.MaxQuarantined {
+		// At the availability floor. Refusing outright lets an attacker pin the
+		// table full with cheap throwaway IPs and shield the real client, so
+		// instead evict the lowest-scoring held client — but ONLY if this newcomer
+		// scores strictly higher. The cap (max held at once) is never exceeded, so
+		// the floor still holds; the N slots just keep the N worst offenders.
+		newScore := d.scoreLocked(a.Client)
+		victim, vscore := "", 0
+		for c := range d.quarantined {
+			if s := d.scoreLocked(c); victim == "" || s < vscore {
+				victim, vscore = c, s
+			}
+		}
+		if victim == "" || newScore <= vscore {
+			capped = true
+		} else {
+			delete(d.quarantined, victim)
+			evicted = victim
+		}
+	}
+	var list []string
+	if !capped {
+		d.quarantined[a.Client] = d.now().Add(time.Duration(d.cfg.TTLMinutes) * time.Minute)
+		list = d.sortedLocked()
+	}
+	d.mu.Unlock()
+
+	if capped {
+		d.emit(dec(d, "defender_cap_reached", a.Client, fmt.Sprintf("at max_quarantined=%d; NOT quarantining (availability floor; every held client scores >= this one)", d.cfg.MaxQuarantined)))
 		return
 	}
-	d.quarantined[a.Client] = d.now().Add(time.Duration(d.cfg.TTLMinutes) * time.Minute)
-	list := d.sortedLocked()
-	d.mu.Unlock()
+	if evicted != "" {
+		d.emit(dec(d, "defender_quarantine_evicted", evicted, "evicted (lowest score) to admit a higher-scoring client at cap"))
+	}
 	d.persist(list)
 	d.emit(dec(d, "defender_quarantine", a.Client, a.Reason))
 }
@@ -178,12 +223,22 @@ func (d *defender) apply(a Action) {
 // prune expires quarantines (time-based, never attacker-driven) and rewrites
 // the set if anything changed.
 func (d *defender) prune() {
+	now := d.now()
+	idle := time.Duration(d.cfg.TTLMinutes) * time.Minute
 	d.mu.Lock()
 	changed := false
 	for c, exp := range d.quarantined {
-		if d.now().After(exp) {
+		if now.After(exp) {
 			delete(d.quarantined, c)
 			changed = true
+		}
+	}
+	// Reclaim idle case state so the cases map cannot grow without bound from many
+	// distinct client IPs (its own slow-memory pressure, separate from quarantine).
+	// A currently-quarantined client keeps its case so its score stays meaningful.
+	for c, cs := range d.cases {
+		if _, q := d.quarantined[c]; !q && !cs.lastSeen.IsZero() && now.Sub(cs.lastSeen) > idle {
+			delete(d.cases, c)
 		}
 	}
 	list := d.sortedLocked()

@@ -504,6 +504,19 @@ func (b *Budget) isExempt(p principal) bool {
 func (b *Budget) roleDim(role string, now time.Time) *dimState {
 	d := b.principalDims[role]
 	if d == nil {
+		// Cap the number of per-role baselines. Role comes from unverified headers
+		// / JWT claims, so an attacker could otherwise mint a fresh role per request
+		// and grow this map without bound. Evict the lightest baseline (fewest
+		// tracked segments), deterministic tie-break on the role string.
+		if cap := b.cfg.MaxTrackedPerDim; cap > 0 && len(b.principalDims) >= cap {
+			mk, mn := "", -1
+			for k, dd := range b.principalDims {
+				if n := len(dd.segs); mn < 0 || n < mn || (n == mn && k < mk) {
+					mk, mn = k, n
+				}
+			}
+			delete(b.principalDims, mk)
+		}
 		d = &dimState{name: "principal", segs: map[string]*segStat{}, started: now}
 		b.principalDims[role] = d
 	}
@@ -546,29 +559,34 @@ func (b *Budget) admit(r *http.Request, who string, key uint64) (string, bool) {
 	defer b.mu.Unlock()
 	now := b.now()
 
+	type ref struct {
+		dim *dimState
+		val string
+	}
+	var refs []ref
+
 	if p := principalInfo(r, b.salt); p.auth && b.principalOn {
 		if b.isExempt(p) || (b.ownRecordFree && ownRecord(p, r)) {
 			return "", true
 		}
 		dim := b.roleDim(p.role, now)
 		b.rollIfNeeded(dim, now)
-		if !b.wouldAdmit(dim, p.seg, key, now) {
-			return "exfil_budget_principal", false
+		refs = append(refs, ref{dim, p.seg})
+		// Backstop: an authenticated caller is STILL metered against the global
+		// aggregate when that dimension is configured, so presenting a (forgeable)
+		// auth header + role cannot slip a distributed scrape past the ceiling the
+		// global segment exists to catch. Role metering is additional, not a bypass.
+		if gd := b.dims["global"]; gd != nil {
+			b.rollIfNeeded(gd, now)
+			refs = append(refs, ref{gd, b.segValue("global", r, who)})
 		}
-		b.commit(dim, p.seg, key, now)
-		return "", true
-	}
-
-	// Anonymous (or principal metering disabled): the static dimensions.
-	type ref struct {
-		dim *dimState
-		val string
-	}
-	refs := make([]ref, 0, len(b.dims))
-	for _, dim := range b.dims {
-		b.rollIfNeeded(dim, now)
-		if val := b.segValue(dim.name, r, who); val != "" {
-			refs = append(refs, ref{dim, val})
+	} else {
+		// Anonymous (or principal metering disabled): the static dimensions.
+		for _, dim := range b.dims {
+			b.rollIfNeeded(dim, now)
+			if val := b.segValue(dim.name, r, who); val != "" {
+				refs = append(refs, ref{dim, val})
+			}
 		}
 	}
 	for _, rf := range refs { // pass 1: check before committing to any

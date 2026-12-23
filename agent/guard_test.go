@@ -92,9 +92,17 @@ func TestFindSecrets(t *testing.T) {
 	if len(s) != 3 {
 		t.Fatalf("matched %d: %v", len(s), s)
 	}
+	has := func(k string) bool {
+		for _, v := range kinds {
+			if v == k {
+				return true
+			}
+		}
+		return false
+	}
 	for _, want := range []string{"aws-key", "stripe-key", "password-hash"} {
-		if !strings.Contains(kinds, want) {
-			t.Fatalf("kinds=%q missing %s", kinds, want)
+		if !has(want) {
+			t.Fatalf("kinds=%v missing %s", kinds, want)
 		}
 	}
 	// Non-secrets must NOT match: a git sha, a short etag, a session id.

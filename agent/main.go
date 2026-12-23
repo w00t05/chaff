@@ -314,10 +314,16 @@ func tail(path string, out chan<- []byte) {
 		time.Sleep(200 * time.Millisecond)
 	}
 	r := bufio.NewReader(f)
+	const maxLine = 1 << 20 // 1 MiB: cap one log line so a newline-less stream can't grow buf forever
 	var buf []byte
 	for {
 		b, err := r.ReadBytes('\n')
-		buf = append(buf, b...)
+		if len(buf) < maxLine { // once at the cap, drop the rest of an over-long line
+			if room := maxLine - len(buf); len(b) > room {
+				b = b[:room] // truncated line fails to parse downstream and is ignored
+			}
+			buf = append(buf, b...)
+		}
 		if err == io.EOF {
 			time.Sleep(50 * time.Millisecond)
 			continue

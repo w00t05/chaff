@@ -18,17 +18,30 @@ import (
 // the quarantine file - it never touches live request handling.
 
 type quarantine struct {
-	path  string
-	mu    sync.RWMutex
-	mtime time.Time
-	set   map[string]bool
+	path      string
+	mu        sync.RWMutex
+	mtime     time.Time
+	lastCheck time.Time
+	set       map[string]bool
 }
 
 func (q *quarantine) reload() {
+	// Throttle: this runs on every request, and a stat() per request is wasteful.
+	// Check the file's mtime at most a couple of times a second; a new quarantine
+	// decision becomes visible within that window.
+	q.mu.RLock()
+	recent := !q.lastCheck.IsZero() && time.Since(q.lastCheck) < 500*time.Millisecond
+	q.mu.RUnlock()
+	if recent {
+		return
+	}
 	fi, err := os.Stat(q.path)
 	if err != nil {
 		return
 	}
+	q.mu.Lock()
+	q.lastCheck = time.Now()
+	q.mu.Unlock()
 	q.mu.RLock()
 	fresh := fi.ModTime().After(q.mtime)
 	q.mu.RUnlock()
