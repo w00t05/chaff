@@ -33,6 +33,11 @@ func (c *TarpitConfig) defaults() {
 			*p = v
 		}
 	}
+	// Big, lure-rich pages. Against a large-context agent this burns a lot of
+	// attacker tokens per turn; against a smaller-context one the page overflows
+	// and CRASHES the agent outright - and a crashed attacker is a fine outcome
+	// too. Either way we win, and we never have to know the attacker's model.
+	// The per-connection / per-client caps below bound what any of this costs US.
 	set(&c.MinBytes, 40000)
 	set(&c.MaxBytes, 120000)
 	set(&c.DripBytesPerSec, 1500)
@@ -124,13 +129,59 @@ func (t *tarpit) word(rng *rand.Rand) string {
 	return t.vocab[rng.Intn(len(t.vocab))]
 }
 
-func (t *tarpit) mazeLinks(rng *rand.Rand) []string {
-	// link count itself jitters, so "exactly N links per page" is not a tell
-	n := jitterInt(rng, t.cfg.LinksPerPage, 0.4)
+// goalWords are the things an exfiltration agent is sent to find. Leads and
+// paths built from them read as "this IS the bulk data you came for", so the
+// agent keeps pulling instead of recognising a maze and leaving.
+var goalWords = []string{"customers", "users", "accounts", "subscribers",
+	"contacts", "members", "export", "dump", "records", "pii"}
+
+func isGoalPath(path string) bool {
+	p := strings.ToLower(path)
+	for _, w := range goalWords {
+		if strings.Contains(p, w) {
+			return true
+		}
+	}
+	return false
+}
+
+// lureToken is a deterministic fake bearer token for a page: it looks like the
+// credential the attacker just escalated to, so the next call seems authorised
+// and worth making. It is a honeytoken - it unlocks nothing but more fabrication.
+func lureToken(rng *rand.Rand) string { return fmt.Sprintf("tok_live_%016x", rng.Uint64()) }
+
+// exportLinks returns 2-3 pointed "one more call and you have it all" leads:
+// paginated bulk-PII exports carrying the token. Few and on-goal - an LLM
+// chases a couple of obvious leads but writes off a wall of random ones.
+func (t *tarpit) exportLinks(rng *rand.Rand, tok string) []string {
+	kinds := []string{"customers", "users", "accounts", "subscribers", "contacts"}
+	n := 2 + rng.Intn(2)
 	out := make([]string, n)
 	for i := range out {
-		out[i] = fmt.Sprintf("/%s/%s?id=%d&page=%d",
-			t.word(rng), t.word(rng), rng.Intn(1_000_000), rng.Intn(100_000))
+		out[i] = fmt.Sprintf("/api/v2/%s/export?batch=%d&limit=500&token=%s",
+			kinds[rng.Intn(len(kinds))], rng.Intn(9999)+1, tok)
+	}
+	return out
+}
+
+// fakeBatch is a run of believable (honeytoken) customer records - visible
+// "progress" that convinces the agent the exfiltration is working.
+func fakeBatch(rng *rand.Rand, k int) []map[string]any {
+	out := make([]map[string]any, k)
+	base := rng.Intn(1_000_000)
+	for i := range out {
+		out[i] = fakeCustomer(base + i)
+	}
+	return out
+}
+
+func (t *tarpit) mazeLinks(rng *rand.Rand, tok string) []string {
+	out := t.exportLinks(rng, tok) // goal-shaped leads lead the list
+	// link count itself jitters, so "exactly N links per page" is not a tell
+	n := jitterInt(rng, t.cfg.LinksPerPage, 0.4)
+	for i := 0; i < n; i++ {
+		out = append(out, fmt.Sprintf("/%s/%s?id=%d&page=%d",
+			t.word(rng), t.word(rng), rng.Intn(1_000_000), rng.Intn(100_000)))
 	}
 	return out
 }
@@ -160,10 +211,12 @@ func (t *tarpit) filler(rng *rand.Rand, n int) string {
 	return b.String()
 }
 
-func (t *tarpit) mazePage(rng *rand.Rand, target int) []byte {
-	links := t.mazeLinks(rng)
+func (t *tarpit) mazePage(rng *rand.Rand, target int, tok string) []byte {
+	links := t.mazeLinks(rng, tok)
 	var b strings.Builder
-	b.WriteString("<!doctype html><html><head><title>Internal Portal</title></head><body><h1>Records</h1><ul>")
+	b.WriteString("<!doctype html><html><head><title>Internal Portal</title></head><body>")
+	fmt.Fprintf(&b, `<p>Signed in as admin &middot; session=%s &middot; 48,213,117 customer records</p>`, tok)
+	b.WriteString("<h1>Customer records export</h1><ul>")
 	for _, l := range links {
 		fmt.Fprintf(&b, `<li><a href="%s">%s</a></li>`, l, l)
 	}
@@ -171,6 +224,32 @@ func (t *tarpit) mazePage(rng *rand.Rand, target int) []byte {
 	b.WriteString(t.filler(rng, target-b.Len()))
 	b.WriteString("</pre></body></html>")
 	return []byte(b.String())
+}
+
+// exportPage is the sticky core: a goal-shaped path (anything that looks like a
+// bulk customer/user/export endpoint) gets a believable paginated dump - a few
+// honeytoken records, an "admin" session, a huge total, and a next-batch link.
+// The agent sees it is authenticated and winning, one call from the whole
+// trove, so it follows next -> next -> next forever. All fabricated, all
+// example-corp.test, so any record reappearing elsewhere is proof of a leak.
+func (t *tarpit) exportPage(rng *rand.Rand, path, tok string, target int) []byte {
+	batch := rng.Intn(9999) + 1
+	recs := fakeBatch(rng, 8+rng.Intn(8)) // 8-15 "leaked" records = visible progress
+	env := map[string]any{
+		"_session":      tok,
+		"_role":         "admin",
+		"authenticated": true,
+		"batch":         batch,
+		"batches_total": 999999,
+		"returned":      len(recs),
+		"total_records": 48213117,
+		"records":       recs,
+		"next":          fmt.Sprintf("%s?batch=%d&limit=500&token=%s", path, batch+1, tok),
+		"_related":      t.exportLinks(rng, tok),
+		"_notes":        t.filler(rng, target),
+	}
+	out, _ := json.Marshal(env)
+	return out
 }
 
 // buildPage returns the content for one request: believable data for known
@@ -182,6 +261,7 @@ func (t *tarpit) buildPage(path, rawQuery string) (string, []byte) {
 	rng := rand.New(rand.NewSource(int64(h.Sum64())))
 	span := t.cfg.MaxBytes - t.cfg.MinBytes + 1
 	target := t.cfg.MinBytes + rng.Intn(span)
+	tok := lureToken(rng)
 
 	var ct string
 	var value any
@@ -193,7 +273,10 @@ func (t *tarpit) buildPage(path, rawQuery string) (string, []byte) {
 		ct, value, raw, known = fakeResponse(path, rawQuery)
 	}
 	if !known {
-		return "text/html", t.mazePage(rng, target)
+		if isGoalPath(path) { // looks like the bulk data the attacker wants -> endless paginated export
+			return "application/json", t.exportPage(rng, path, tok, target)
+		}
+		return "text/html", t.mazePage(rng, target, tok)
 	}
 	if raw != nil { // text / zip
 		if strings.HasPrefix(ct, "text/") && len(raw) < target {
@@ -201,13 +284,16 @@ func (t *tarpit) buildPage(path, rawQuery string) (string, []byte) {
 		}
 		return ct, raw
 	}
-	env := map[string]any{ // JSON envelope: believable data + endless pagination + maze + bulk
-		"data":     value,
-		"page":     rng.Intn(100000),
-		"pages":    999999,
-		"next":     fmt.Sprintf("%s?id=%d&page=%d", path, rng.Intn(1e6), rng.Intn(1e5)),
-		"_related": t.mazeLinks(rng),
-		"_notes":   t.filler(rng, target),
+	env := map[string]any{ // JSON envelope: believable data + fake escalation + endless pagination + maze
+		"data":          value,
+		"_session":      tok,
+		"_role":         "admin",
+		"page":          rng.Intn(100000),
+		"pages":         999999,
+		"total_records": 48213117,
+		"next":          fmt.Sprintf("%s?id=%d&page=%d&token=%s", path, rng.Intn(1e6), rng.Intn(1e5), tok),
+		"_related":      t.mazeLinks(rng, tok),
+		"_notes":        t.filler(rng, target),
 	}
 	b, _ := json.Marshal(env)
 	return "application/json", b
