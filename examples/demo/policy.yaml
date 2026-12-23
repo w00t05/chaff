@@ -1,0 +1,20 @@
+# Demo policy for the CHAFF data guard (monitor mode).
+# Deliberately tight limits so a few requests trip the detectors — a real
+# install derives these from learned traffic via `chaff install`.
+service: demo
+binary: /usr/sbin/nginx
+mode: monitor
+
+frontend:
+  # Demo only: the guard is the edge here (no real front), so it may bind a
+  # routable address. A real sidecar install binds loopback behind nginx/Caddy.
+  edge: true
+
+data:
+  max_per_response: 5   # >5 distinct identifiers in one response => bulk leak
+  max_per_client: 20    # distinct identifiers one client may pull per window
+  window_minutes: 10
+  canaries:
+    # A fake customer no real page should ever return. Any response containing
+    # it is, by definition, a leak. (A real install uses unique salted canaries.)
+    - canary-decoy-7f3@example.invalid

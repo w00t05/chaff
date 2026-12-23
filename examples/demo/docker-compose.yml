@@ -1,0 +1,34 @@
+name: chaff-demo
+
+# A self-contained CHAFF demo: a "customer API" backend with the CHAFF data
+# guard inline in front of it, in monitor mode. Scrape the endpoint through the
+# guard and watch it flag the leak — without blocking anything.
+#
+#   docker compose up --build        # start backend + guard
+#   # in another shell, act like a scraper:
+#   for i in $(seq 1 5); do curl -s localhost:8080/customers.json >/dev/null; done
+#   docker compose logs chaff        # see the incidents the guard logged
+#
+# See README.md in this directory for what to look for.
+
+services:
+  # The app CHAFF protects. nginx serves a canned customer list as
+  # application/json — stands in for any real data endpoint.
+  backend:
+    image: nginx:alpine
+    volumes:
+      - ./data:/usr/share/nginx/html:ro
+
+  # CHAFF's inline data guard, built from this repo. Monitor mode: it inspects
+  # every response and logs incidents to stdout, but passes all traffic through.
+  chaff:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    command: ["guard", "/policy.yaml", "0.0.0.0:8080", "http://backend:80"]
+    volumes:
+      - ./policy.yaml:/policy.yaml:ro
+    ports:
+      - "8080:8080"
+    depends_on:
+      - backend

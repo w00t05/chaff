@@ -195,6 +195,46 @@ point is the *shape* of the exchange, not the absolute numbers.
 
 ---
 
+## Performance
+
+The data guard is **inline** — it buffers each response to inspect it, so it adds
+latency to the responses it scans. The cost is dominated by reading the body for
+identifiers and secrets, so it tracks the amount of *PII-bearing text* in a
+response, not the raw byte count. Bodies with no PII markers, and all
+binary/image/video responses, skip the regex scan on a byte-level prefilter.
+
+Measured as the delta between the full guard and a bare reverse proxy over the
+same backend and loopback transport (`go test -bench=BenchmarkGuardOverhead` in
+`agent/`; mean per request on one box — treat these as ratios, not an SLA):
+
+| Response | Added latency |
+|---|--:|
+| 10 KB JSON, ~85 customer records (typical API page) | **~1 ms** |
+| 100 KB HTML page, no PII (common web page) | **~1 ms** |
+| 1 MB image / binary (skipped by content type) | **~3.5 ms** |
+| 100 KB JSON, email/number-dense | **~10 ms** |
+| 1 MB JSON, ~8.7k records (bulk dump) | **~100 ms** |
+
+Takeaways:
+
+- **Most traffic is cheap.** No-PII pages and all non-text responses are ~1 ms or
+  less regardless of size — the scan never runs.
+- **Cost scales with PII-bearing text** (~0.1 ms/KB), because that is the content
+  the guard genuinely has to read. A normal paginated response adds about a
+  millisecond.
+- **A large PII-dense response is the expensive case** — but a 1 MB body full of
+  customer records is itself the bulk leak CHAFF exists to flag and cap, not a
+  shape a well-behaved endpoint serves. Oversized responses (>8 MiB) are passed
+  through untouched in monitor mode and capped in enforce mode.
+
+This is the tradeoff against a request-side or in-process tool: CHAFF reads
+response bodies so it can catch exfiltration those tools can't see, and that
+reading isn't free. Deployments sensitive to tail latency on large data
+endpoints should set `route_bytes` caps and stay in monitor mode until the cost
+is measured on their own traffic.
+
+---
+
 ## Platforms
 
 CHAFF's data plane is OS-agnostic Go and runs unchanged on Linux and Windows.
@@ -240,6 +280,27 @@ One static binary, one command. `chaff install` learns the site, derives this
 install's unique salted footprint, lays down the binary + policy + honeypot
 profile, generates the reflex policies and service units, and prints the
 remaining steps.
+
+### Try it in 60 seconds
+
+See the guard catch a leak with a self-contained Docker Compose demo — a
+customer-data backend with CHAFF inline in front, in monitor mode:
+
+```sh
+cd examples/demo
+docker compose up --build
+# then, in another shell, pull two data endpoints through the guard:
+curl -s localhost:8080/customers.json >/dev/null   # contains a planted canary
+curl -s localhost:8080/orders.json    >/dev/null   # 7 emails, over the limit
+docker compose logs chaff
+```
+
+You'll see `canary_record_leak` and `bulk_data_leak` incidents — a successful
+data pull a request-side filter never sees. Details in
+[`examples/demo`](examples/demo).
+
+Prebuilt binaries and a container image (`ghcr.io/w00t05/chaff`) are attached to
+each [release](https://github.com/w00t05/chaff/releases). To build from source:
 
 ```sh
 # build

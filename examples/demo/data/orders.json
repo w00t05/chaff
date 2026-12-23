@@ -1,0 +1,11 @@
+{
+  "orders": [
+    {"ref": "A-5001", "buyer": "jordan.avery@example.com"},
+    {"ref": "A-5002", "buyer": "priya.n@example.com"},
+    {"ref": "A-5003", "buyer": "sam.okafor@example.com"},
+    {"ref": "A-5004", "buyer": "lena.fischer@example.com"},
+    {"ref": "A-5005", "buyer": "diego.marin@example.com"},
+    {"ref": "A-5006", "buyer": "yuki.tanaka@example.com"},
+    {"ref": "A-5007", "buyer": "omar.haddad@example.com"}
+  ]
+}

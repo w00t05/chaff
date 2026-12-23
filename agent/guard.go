@@ -62,16 +62,66 @@ func luhn(s string) bool {
 	return n >= 13 && n <= 19 && sum%10 == 0
 }
 
+// hasLongDigitRun reports whether b holds a run of >=n digits (single space or
+// dash separators allowed, as in a card number). A card needs 13+ digits, so a
+// body whose longest such run is shorter (phone numbers, ids, prices) skips the
+// comparatively slow cardRE pass entirely.
+func hasLongDigitRun(b []byte, n int) bool {
+	run := 0
+	for i := 0; i < len(b); i++ {
+		c := b[i]
+		switch {
+		case c >= '0' && c <= '9':
+			run++
+			if run >= n {
+				return true
+			}
+		case c == ' ' || c == '-':
+			// separator: keep the run only if the next byte is another digit
+		default:
+			run = 0
+		}
+	}
+	return false
+}
+
+// maxPIIMatches bounds how many identifiers one response scan collects. Any
+// response past it is already a flagrant bulk leak (orders of magnitude over any
+// sane per-response limit), so stopping early changes no verdict while capping
+// the work a hostile or pathological body can impose.
+const maxPIIMatches = 20000
+
+// anyMarker is a cheap literal gate: it reports whether any required substring
+// is present (nil/empty => always true). bytes scanning runs at ~GB/s, so this
+// lets a body that cannot possibly match a pattern skip the (far slower) regex.
+func anyMarker(b []byte, markers []string) bool {
+	if len(markers) == 0 {
+		return true
+	}
+	for _, m := range markers {
+		if bytes.Contains(b, []byte(m)) {
+			return true
+		}
+	}
+	return false
+}
+
 // findPII returns the distinct identifiers in a body. Values stay in memory
-// only: incidents report counts, never the data itself.
+// only: incidents report counts, never the data itself. An email requires '@'
+// and a card requires a digit, so a body with neither skips the regex passes
+// (Go's regexp is ~100x slower than the byte scan that rules it out).
 func findPII(b []byte) map[string]bool {
 	out := map[string]bool{}
-	for _, e := range emailRE.FindAll(b, -1) {
-		out[strings.ToLower(string(e))] = true
+	if bytes.IndexByte(b, '@') >= 0 {
+		for _, e := range emailRE.FindAll(b, maxPIIMatches) {
+			out[strings.ToLower(string(e))] = true
+		}
 	}
-	for _, c := range cardRE.FindAll(b, -1) {
-		if luhn(string(c)) {
-			out[string(c)] = true
+	if hasLongDigitRun(b, 13) {
+		for _, c := range cardRE.FindAll(b, maxPIIMatches) {
+			if luhn(string(c)) {
+				out[string(c)] = true
+			}
 		}
 	}
 	return out
@@ -84,17 +134,18 @@ func findPII(b []byte) map[string]bool {
 // hashes, so the false positives would be worse than the gap. JWTs are left
 // out too: auth endpoints legitimately return them.
 type secretPat struct {
-	kind string
-	re   *regexp.Regexp
+	kind    string
+	markers []string // cheap literal gate: skip the regex unless one is present
+	re      *regexp.Regexp
 }
 
 var secretPats = []secretPat{
-	{"private-key", regexp.MustCompile(`-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----`)},
-	{"password-hash", regexp.MustCompile(`\$(?:1|2[aby]?|5|6|y)\$[A-Za-z0-9./]+\$[A-Za-z0-9./]{10,}`)},
-	{"password-hash", regexp.MustCompile(`\$argon2(?:id|i|d)\$[A-Za-z0-9+/$,=]{20,}`)},
-	{"aws-key", regexp.MustCompile(`\b(?:AKIA|ASIA)[A-Z0-9]{16}\b`)},
-	{"stripe-key", regexp.MustCompile(`\b[sr]k_live_[A-Za-z0-9]{16,}\b`)},
-	{"sendgrid-key", regexp.MustCompile(`\bSG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}\b`)},
+	{"private-key", []string{"PRIVATE KEY"}, regexp.MustCompile(`-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----`)},
+	{"password-hash", []string{"$"}, regexp.MustCompile(`\$(?:1|2[aby]?|5|6|y)\$[A-Za-z0-9./]+\$[A-Za-z0-9./]{10,}`)},
+	{"password-hash", []string{"$argon2"}, regexp.MustCompile(`\$argon2(?:id|i|d)\$[A-Za-z0-9+/$,=]{20,}`)},
+	{"aws-key", []string{"AKIA", "ASIA"}, regexp.MustCompile(`\b(?:AKIA|ASIA)[A-Z0-9]{16}\b`)},
+	{"stripe-key", []string{"k_live_"}, regexp.MustCompile(`\b[sr]k_live_[A-Za-z0-9]{16,}\b`)},
+	{"sendgrid-key", []string{"SG."}, regexp.MustCompile(`\bSG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}\b`)},
 }
 
 // findSecrets returns the distinct secret/credential values in a body and the
@@ -104,6 +155,9 @@ func findSecrets(b []byte) (map[string]bool, []string) {
 	out := map[string]bool{}
 	kinds := map[string]bool{}
 	for _, p := range secretPats {
+		if !anyMarker(b, p.markers) {
+			continue // the pattern cannot match without its literal marker
+		}
 		for _, m := range p.re.FindAll(b, -1) {
 			out[string(m)] = true
 			kinds[p.kind] = true

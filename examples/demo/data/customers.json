@@ -1,0 +1,12 @@
+{
+  "customers": [
+    {"id": 1001, "name": "Jordan Avery",   "email": "jordan.avery@example.com",   "city": "Riverton"},
+    {"id": 1002, "name": "Priya Natarajan", "email": "priya.n@example.com",         "city": "Westfall"},
+    {"id": 1003, "name": "Sam Okafor",      "email": "sam.okafor@example.com",      "city": "Brightwater"},
+    {"id": 1004, "name": "Lena Fischer",    "email": "lena.fischer@example.com",    "city": "Thornbury"},
+    {"id": 1005, "name": "Diego Marin",     "email": "diego.marin@example.com",     "city": "Castlemere"},
+    {"id": 1006, "name": "Yuki Tanaka",     "email": "yuki.tanaka@example.com",     "city": "Fairhaven"},
+    {"id": 1007, "name": "Omar Haddad",     "email": "omar.haddad@example.com",     "city": "Stonegate"},
+    {"id": 9999, "name": "DO NOT SHIP",     "email": "canary-decoy-7f3@example.invalid", "city": "—"}
+  ]
+}
