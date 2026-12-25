@@ -680,6 +680,12 @@ func install(args []string) error {
 		}
 	}
 
+	// Record the resolved plan so `status` and `uninstall` need no re-supplied
+	// flags. Best-effort: a failure here must not fail an otherwise-good install.
+	if err := writeManifest(pl.installDir, manifestFrom(pl, o, p.Mode, pl.fp.PolicyName)); err != nil {
+		fmt.Printf("  warn: could not write install manifest: %v\n", err)
+	}
+
 	fmt.Printf("installed to %s (footprint %q, ports %d/%d/%d)\n",
 		pl.installDir, pl.fp.PolicyName, pl.fp.GuardPort, pl.fp.DivertPort, pl.fp.HoneyPort)
 	sensor := sensorName(pl.os)
@@ -697,6 +703,9 @@ func install(args []string) error {
 			fmt.Printf("activated: %s policy loaded, services enabled and started.\n", sensor)
 		} else {
 			fmt.Printf("activated: services enabled and started; %s policy NOT loaded.\n", sensor)
+		}
+		if mf, ok, _ := readManifest(pl.installDir); ok {
+			activationSummary(mf)
 		}
 	}
 	printNextSteps(pl, o, note, unitDir, hasSensor)

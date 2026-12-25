@@ -394,17 +394,55 @@ func watch(p Policy, klog, alog string) {
 	}
 }
 
+// printUsage prints grouped, operator-first help. The plumbing verbs the
+// systemd units call (guard/divert/honeypot/defend/watch...) are summarized
+// under "advanced", not listed one by one, so a sysadmin sees the five commands
+// they actually run, not fifteen.
+func printUsage(w io.Writer) {
+	fmt.Fprint(w, `chaff — Counter-Hostile AI Fabrication Framework
+
+Day-to-day commands:
+  chaff install WEBROOT [flags]   set up CHAFF in front of a site (writes a plan;
+                                  add --activate to start it, --dry-run to preview)
+  chaff status POLICY             is it working? services, ports, reflexes, incidents
+  chaff uninstall POLICY [--yes]  clean teardown (prints the plan; --yes to run it)
+  chaff canaries POLICY           print this install's canaries to plant in your datastore
+  chaff verify POLICY [FILE]      scan a dump/paste for this install's honeytokens
+  chaff footprint POLICY          recover this install's salted names, ports and role->unit map
+  chaff help                      this message
+
+Common install flags:
+  --target URL          upstream app the guard proxies to (default http://127.0.0.1:3000)
+  --mode monitor|enforce  start in monitor (default), flip to enforce once tuned
+  --front auto|sidecar|lb|edge|nlb   topology (auto-detects nginx/Apache/Caddy/... )
+  --app-service NAME    systemd unit of the app, to attach the hardening sandbox
+  --activate            also load reflexes and enable+start the services
+  --dry-run             print the full plan and write nothing
+
+Advanced (run by the generated service units, rarely by hand):
+  learn, gen, gendenied, genself, genwin, sandbox, check,
+  guard, divert, honeypot, defend, watch, watchwin
+
+Start in monitor mode, watch `+"`chaff status`"+` and the incident logs on real traffic,
+then re-run install with --mode enforce.
+`)
+}
+
 func main() {
-	if len(os.Args) < 3 {
-		log.Fatal("usage: chaff install WEBROOT [flags] | learn WEBROOT OUTDIR [LOG] | gen|gendenied|sandbox|check|canaries POLICY | guard POLICY LISTEN TARGET | watch POLICY TETRAGON_LOG ACCESS_LOG")
+	if len(os.Args) < 2 {
+		printUsage(stderr)
+		os.Exit(2)
 	}
-	if os.Args[1] == "install" {
+	switch os.Args[1] {
+	case "help", "-h", "--help", "-help":
+		printUsage(os.Stdout)
+		return
+	case "install":
 		if err := install(os.Args[2:]); err != nil {
 			log.Fatal(err)
 		}
 		return
-	}
-	if os.Args[1] == "learn" {
+	case "learn":
 		if len(os.Args) < 4 {
 			log.Fatal("usage: chaff learn WEBROOT OUTDIR [ACCESS_LOG]")
 		}
@@ -416,6 +454,16 @@ func main() {
 			log.Fatal(err)
 		}
 		return
+	case "status":
+		status(os.Args[2:])
+		return
+	case "uninstall":
+		uninstall(os.Args[2:])
+		return
+	}
+	if len(os.Args) < 3 {
+		printUsage(stderr)
+		os.Exit(2)
 	}
 	p, err := load(os.Args[2])
 	if err != nil {

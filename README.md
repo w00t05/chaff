@@ -281,6 +281,48 @@ install's unique salted footprint, lays down the binary + policy + honeypot
 profile, generates the reflex policies and service units, and prints the
 remaining steps.
 
+### Install the binary
+
+```sh
+# latest release binary, checksum-verified, onto your PATH (Linux amd64/arm64)
+curl -fsSL https://raw.githubusercontent.com/w00t05/chaff/main/install.sh | sh
+```
+
+Prefer to do it by hand? Prebuilt binaries, a `SHA256SUMS` file, and a container
+image (`ghcr.io/w00t05/chaff`) are attached to each
+[release](https://github.com/w00t05/chaff/releases); on Windows, grab the
+`.exe` and use the generated PowerShell service script. The installer only
+places the `chaff` command — it starts nothing on your host.
+
+### The whole workflow
+
+```sh
+# 1. preview the plan (writes nothing)
+chaff install /var/www/app --target http://127.0.0.1:3000 --app-service myapp --dry-run
+
+# 2. commit it in monitor mode and start the services
+chaff install /var/www/app --target http://127.0.0.1:3000 --app-service myapp --activate
+
+# 3. point your front at CHAFF (install prints the exact snippet for nginx/Apache/…)
+#    then confirm the whole chain is live:
+chaff status /usr/lib/<footprint>/policy.yaml
+
+# 4. plant this install's canaries in your real datastore
+chaff canaries /usr/lib/<footprint>/policy.yaml
+
+# …watch incidents on real traffic, then re-run step 2 with --mode enforce.
+
+# changed your mind? one clean command back out (prints the plan; --yes to run):
+chaff uninstall /usr/lib/<footprint>/policy.yaml --yes
+```
+
+`chaff status` is the "did it work?" check — it reports every service, every
+loopback listener, whether the kernel reflex layer is loaded, and how many
+incidents have been recorded, then a single ✓/✗ verdict. `chaff uninstall`
+reverses exactly what `install` laid down (services, reflex policies, files),
+keeping your incident logs unless you pass `--purge`. Run `chaff help` for the
+full command list.
+
 ### Try it in 60 seconds
 
 See the guard catch a leak with a self-contained Docker Compose demo — a
@@ -299,23 +341,17 @@ You'll see `canary_record_leak` and `bulk_data_leak` incidents — a successful
 data pull a request-side filter never sees. Details in
 [`examples/demo`](examples/demo).
 
-Prebuilt binaries and a container image (`ghcr.io/w00t05/chaff`) are attached to
-each [release](https://github.com/w00t05/chaff/releases). To build from source:
+### Build from source
+
+Rather than a release binary:
 
 ```sh
-# build
 cd agent && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o chaff .
-
-# plan an install (writes nothing)
-./chaff install /var/www/app --target http://127.0.0.1:3000 --app-service myapp --dry-run
-
-# commit it, in monitor mode, then review incidents before enforcing
-./chaff install /var/www/app --target http://127.0.0.1:3000 --app-service myapp
 ```
 
-Start in **monitor** mode, watch the incident reports on your real traffic, then
-flip to `enforce`. Without `--activate`, nothing on the host is started — the
-units and load commands are printed for review first.
+Without `--activate`, `install` starts nothing — the units and load commands are
+printed for review first. Always start in **monitor** mode and review incidents
+(`chaff status`) on your real traffic before flipping to `enforce`.
 
 <details>
 <summary><b>Install options</b></summary>
