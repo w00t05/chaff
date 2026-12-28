@@ -48,17 +48,27 @@ func status(args []string) {
 	if mf.OS != "" && mf.OS != hostOS() {
 		fmt.Printf("    (target OS %s != this host %s — cannot check services live)\n", mf.OS, hostOS())
 	} else {
+		sensorOn := reflexAvailable(mf.OS)
 		for _, role := range roleOrder(mf) {
 			unit := mf.RoleUnit[role]
 			if unit == "" {
 				continue
 			}
 			state := serviceState(mf.OS, unit)
-			mark := markFor(state == "active" || state == "running")
-			if state != "active" && state != "running" {
+			up := state == "active" || state == "running"
+			// The reflex watcher is designed to stay off until the kernel sensor
+			// (Tetragon/Sysmon) is installed — install leaves it disabled. An
+			// inactive watch with no sensor is the expected state, not a failure;
+			// flag it as a warning and don't count it against the verdict. With a
+			// sensor present, an inactive watch IS a real failure.
+			if !up && reflexWatchExpectedOff(role, sensorOn) {
+				fmt.Printf("    ! %-9s %-7s %s  (reflex sensor absent — expected off)\n", role, state, unit)
+				continue
+			}
+			if !up {
 				ok = false
 			}
-			fmt.Printf("    %s %-9s %-7s %s\n", mark, role, state, unit)
+			fmt.Printf("    %s %-9s %-7s %s\n", markFor(up), role, state, unit)
 		}
 	}
 
@@ -152,6 +162,15 @@ func activationSummary(mf manifest) {
 	} else {
 		fmt.Println("  some components are not up yet — run `chaff status` on this policy for the per-component detail.")
 	}
+}
+
+// reflexWatchExpectedOff reports whether a down unit is the reflex watcher in
+// its expected-off state: the watch/watchwin role with no kernel sensor present.
+// Install leaves that unit disabled until Tetragon/Sysmon is installed, so it
+// must not count against the health verdict. Any other down unit — or the watch
+// unit when a sensor IS present — is a real failure.
+func reflexWatchExpectedOff(role string, sensorOn bool) bool {
+	return (role == "watch" || role == "watchwin") && !sensorOn
 }
 
 // --- small status helpers ---

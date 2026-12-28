@@ -81,3 +81,24 @@ func TestPortChecksMinimal(t *testing.T) {
 		t.Fatalf("minimal chain: want only the entry check, got %v", min)
 	}
 }
+
+// The reflex watcher being down with no kernel sensor is the expected state and
+// must NOT count against the status verdict; any other down unit is a failure.
+func TestReflexWatchExpectedOff(t *testing.T) {
+	cases := []struct {
+		role     string
+		sensorOn bool
+		want     bool
+	}{
+		{"watch", false, true},    // no sensor -> expected off
+		{"watchwin", false, true}, // windows analog
+		{"watch", true, false},    // sensor present -> down watch IS a failure
+		{"guard", false, false},   // a core unit down is always a failure
+		{"divert", false, false},
+	}
+	for _, c := range cases {
+		if got := reflexWatchExpectedOff(c.role, c.sensorOn); got != c.want {
+			t.Errorf("reflexWatchExpectedOff(%q, sensorOn=%v)=%v want %v", c.role, c.sensorOn, got, c.want)
+		}
+	}
+}
